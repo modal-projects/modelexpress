@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 import traceback
 import uuid
@@ -206,6 +207,37 @@ class NativeLoadStrategy(LoadStrategy):
 # ---------------------------------------------------------------------------
 
 
+_nixl_manager_pool = concurrent.futures.ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix="mx-nixl-manager"
+)
+
+
+def start_nixl_manager(ctx: LoadContext) -> None:
+    """Start creating the main load's NIXL manager in the background.
+
+    Backend setup takes seconds (about 2 s on B300 with 16 EFA devices) and
+    releases the GIL, so it overlaps model preparation and source discovery
+    instead of running inside register_tensors.
+    """
+    if (
+        not ctx.p2p_enabled
+        or ctx.p2p_role != "main"
+        or ctx.nixl_manager is not None
+        or ctx.nixl_manager_future is not None
+        or not _metadata_publication_configured(ctx)
+        or not is_nixl_available()
+    ):
+        return
+    ctx.nixl_manager_future = _nixl_manager_pool.submit(
+        _init_nixl_manager,
+        ctx.global_rank,
+        ctx.device_id,
+        "auto",
+        envs.MX_METADATA_PORT + ctx.device_id,
+        ctx.accelerator_backend,
+    )
+
+
 def _init_nixl_manager(
     global_rank: int,
     device_id: int,
@@ -334,6 +366,9 @@ def register_tensors(
                 # produced "Address already in use [98]". Register into the
                 # agent the main load already bound.
                 ctx.nixl_manager = ctx.shared_nixl_manager
+            elif getattr(ctx, "nixl_manager_future", None) is not None:
+                future, ctx.nixl_manager_future = ctx.nixl_manager_future, None
+                ctx.nixl_manager = future.result()
             else:
                 base_port = envs.MX_METADATA_PORT
                 listen_port = base_port + ctx.device_id

@@ -28,6 +28,7 @@ from .base import (
     publish_source_if_supported,
     register_tensors,
     publish_metadata,
+    start_nixl_manager,
     unpublish_metadata,
 )
 
@@ -181,6 +182,7 @@ def execute_load_strategies(
     strategies: list[LoadStrategy],
 ) -> nn.Module:
     """Execute an ordered policy using the common fallback lifecycle."""
+    start_nixl_manager(ctx)
     eligible = [strategy for strategy in strategies if strategy.is_available(ctx)]
     collective = ctx.adapter.collective_loading is True
     if collective:

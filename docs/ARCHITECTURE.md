@@ -1288,6 +1288,8 @@ Manages a NIXL agent and RDMA transfers for a single GPU worker:
 | `receive_from_source(source_metadata, source_tensors, ..., remote_agent_name)` | Execute RDMA read transfer; `remote_agent_name` skips `add_remote_agent` (P2P) |
 | `shutdown()` | Clean up NIXL agent and resources |
 
+**Background agent creation.** A main load with P2P publication starts creating its NIXL agent on a background thread when the strategy chain starts (`start_nixl_manager`). Backend setup takes seconds and releases the GIL, so it overlaps model preparation and source discovery; `register_tensors` takes the finished manager.
+
 **Optional NIC pinning.** `MX_RDMA_NIC_PIN=auto` probes PCIe topology at agent init and pins `UCX_NET_DEVICES` to a NUMA-local IB NIC per worker. Workaround for [openucx/ucx#11259](https://github.com/openucx/ucx/issues/11259); see [`docs/DEPLOYMENT.md`](DEPLOYMENT.md) for details.
 
 ### vLLM Loader

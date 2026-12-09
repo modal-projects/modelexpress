@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Generic, TypeAlias, TypeVar
 
@@ -108,6 +109,9 @@ class LoadContext:
     # Optional engine-level gate checked before weight metadata is advertised.
     source_ready_fn: Callable[[], bool] | None = None
     nixl_manager: NixlTransferManager | None = None
+    # Main load: the NIXL manager start_nixl_manager is creating in the
+    # background; register_tensors takes it.
+    nixl_manager_future: Future[NixlTransferManager] | None = None
     tensors: dict[str, torch.Tensor] = field(default_factory=dict)
     # When MX_VMM_ARENA=1, maybe_enter_vmm_arena populates this with the
     # active VmmArena. Strategies that register tensors with NIXL can use
