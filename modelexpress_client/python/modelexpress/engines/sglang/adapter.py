@@ -308,8 +308,18 @@ class SglangAdapter(EngineAdapter):
         if result.model is None:
             raise RuntimeError("SGLang post-load processing requires result.model")
 
-        from sglang.srt.model_loader.loader import device_loading_context
+        from sglang.srt.model_loader import loader as sglang_loader
 
+        # SGLang's own postprocess also re-points modules that share Parameters
+        # (e.g. GLM LoopLM's later cycles) at the post-processed tensors.
+        postprocess_weights = getattr(
+            sglang_loader.DefaultModelLoader, "postprocess_weights", None
+        )
+        if postprocess_weights is not None:
+            postprocess_weights(result.model, self.target_device)
+            return result
+
+        device_loading_context = sglang_loader.device_loading_context
         for _, module in result.model.named_modules():
             quant_method = getattr(module, "quant_method", None)
             if quant_method is not None:

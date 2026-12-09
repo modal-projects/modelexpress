@@ -1803,3 +1803,54 @@ def test_sglang_target_discovery_keeps_embed_and_head():
 
     assert "model.embed_tokens.weight" in tensors
     assert "lm_head.weight" in tensors
+
+
+def _install_sglang_loader(monkeypatch, loader_mod):
+    sglang_mod = ModuleType("sglang")
+    srt_mod = ModuleType("sglang.srt")
+    model_loader_mod = ModuleType("sglang.srt.model_loader")
+    model_loader_mod.loader = loader_mod
+    monkeypatch.setitem(sys.modules, "sglang", sglang_mod)
+    monkeypatch.setitem(sys.modules, "sglang.srt", srt_mod)
+    monkeypatch.setitem(sys.modules, "sglang.srt.model_loader", model_loader_mod)
+    monkeypatch.setitem(sys.modules, "sglang.srt.model_loader.loader", loader_mod)
+
+
+def test_sglang_post_processing_runs_the_loaders_postprocess(monkeypatch):
+    """Receivers post-process through SGLang's loader, which also rebinds shared Parameters."""
+    calls = []
+    loader_mod = ModuleType("sglang.srt.model_loader.loader")
+    loader_mod.DefaultModelLoader = SimpleNamespace(
+        postprocess_weights=lambda model, device: calls.append((model, device))
+    )
+    _install_sglang_loader(monkeypatch, loader_mod)
+    adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
+    model = nn.Linear(2, 2)
+
+    adapter._process_weights_after_loading(LoadResult(value=model, model=model))
+
+    assert calls == [(model, adapter.target_device)]
+
+
+def test_sglang_post_processing_without_loader_postprocess(monkeypatch):
+    """Older SGLang without postprocess_weights processes each quantized module."""
+    entered = []
+
+    @contextmanager
+    def device_loading_context(module, device):
+        entered.append(module)
+        yield
+
+    loader_mod = ModuleType("sglang.srt.model_loader.loader")
+    loader_mod.DefaultModelLoader = SimpleNamespace()
+    loader_mod.device_loading_context = device_loading_context
+    _install_sglang_loader(monkeypatch, loader_mod)
+    adapter = SglangAdapter(_load_config(), _model_config(), _device_config())
+    model = nn.Sequential(nn.Linear(2, 2), nn.Linear(2, 2))
+    quant_method = MagicMock()
+    model[1].quant_method = quant_method
+
+    adapter._process_weights_after_loading(LoadResult(value=model, model=model))
+
+    assert entered == [model[1]]
+    quant_method.process_weights_after_loading.assert_called_once_with(model[1])
