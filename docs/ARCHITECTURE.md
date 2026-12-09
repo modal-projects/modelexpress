@@ -1290,6 +1290,8 @@ Manages a NIXL agent and RDMA transfers for a single GPU worker:
 
 **Background agent creation.** A main load with P2P publication starts creating its NIXL agent on a background thread when the strategy chain starts (`start_nixl_manager`). Backend setup takes seconds and releases the GIL, so it overlaps model preparation and source discovery; `register_tensors` takes the finished manager.
 
+**Reachable-source probe.** Sources are listed per scope, which can span places RDMA does not connect, such as two AWS availability zones. Before an RDMA attempt, `SourceProbe` (`load_strategy/source_probe.py`) checks up to 64 candidates over TCP in parallel while the background agent is built, then loads the NIXL metadata of every candidate that answered. The attempt starts from the first candidate to answer TCP, the receive uses the first whose metadata loaded and disconnects the rest, and when none answers or connects the strategy fails over to the next one without waiting out `MX_NIXL_METADATA_TIMEOUT`.
+
 **Optional NIC pinning.** `MX_RDMA_NIC_PIN=auto` probes PCIe topology at agent init and pins `UCX_NET_DEVICES` to a NUMA-local IB NIC per worker. Workaround for [openucx/ucx#11259](https://github.com/openucx/ucx/issues/11259); see [`docs/DEPLOYMENT.md`](DEPLOYMENT.md) for details.
 
 ### vLLM Loader

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 import math
 import os
@@ -42,6 +43,7 @@ from .base import (
     register_tensors,
 )
 from .context import LoadResult, is_draft_tensor_name
+from .source_probe import NOT_PROBED, SourceProbe
 
 logger = logging.getLogger("modelexpress.strategy_rdma")
 
@@ -245,6 +247,16 @@ class RdmaStrategy(LoadStrategy):
                 "No main-load NIXL agent for the draft pass", mutated=False
             )
         candidates = self._find_source_instances(ctx)
+        self._probe = None
+        self._none_reachable = False
+        manager_future = getattr(ctx, "nixl_manager_future", None)
+        if (
+            candidates
+            and isinstance(manager_future, concurrent.futures.Future)
+            and not _is_draft_pass(ctx)
+        ):
+            self._probe = SourceProbe(ctx, manager_future, candidates)
+            candidates = self._probe.live_first(candidates)
         if not candidates:
             logger.info(
                 f"[Worker {ctx.global_rank}] No RDMA source available, skipping"
@@ -312,7 +324,9 @@ class RdmaStrategy(LoadStrategy):
                     worker_id,
                 )
             except StrategyFailed as e:
-                has_next_candidate = attempt_index + 1 < len(attempts)
+                has_next_candidate = (
+                    attempt_index + 1 < len(attempts) and not self._none_reachable
+                )
                 selection_metrics.observe_transfer_seconds(
                     policy,
                     "retry" if has_next_candidate else "fallback",
@@ -578,6 +592,39 @@ class RdmaStrategy(LoadStrategy):
             )
         return scoped
 
+    def _reachable_source(
+        self,
+        ctx: LoadContext,
+        source_worker: p2p_pb2.WorkerMetadata,
+        source_worker_id: str,
+    ) -> tuple[p2p_pb2.WorkerMetadata, str]:
+        """Return the source to receive from: the first candidate the probe connected to."""
+        probe, self._probe = getattr(self, "_probe", None), None
+        if probe is None:
+            return source_worker, source_worker_id
+        start = time.perf_counter()
+        chosen = probe.chosen()
+        if chosen is NOT_PROBED:
+            return source_worker, source_worker_id
+        if chosen is None:
+            self._none_reachable = True
+            raise StrategyFailed("No RDMA-reachable source", mutated=True)
+        if chosen.worker_id != source_worker_id:
+            source_worker = self._fetch_worker_metadata(
+                ctx, chosen.mx_source_id, chosen.worker_id
+            )
+            if source_worker is None:
+                raise StrategyFailed(
+                    f"Reachable source {chosen.worker_id} has no metadata",
+                    mutated=True,
+                )
+        logger.info(
+            f"[Worker {ctx.global_rank}] [TIMING] reachable source pick: waited "
+            f"{time.perf_counter() - start:.3f}s, using {chosen.worker_id} "
+            f"(attempt had {source_worker_id})"
+        )
+        return source_worker, chosen.worker_id
+
     def _fetch_worker_metadata(
         self,
         ctx: LoadContext,
@@ -735,6 +782,9 @@ class RdmaStrategy(LoadStrategy):
         """Receive fully-processed tensors via RDMA from the detected source."""
         receive_start = time.perf_counter()
         policy = configured_policy_label()
+        source_worker, source_worker_id = self._reachable_source(
+            ctx, source_worker, source_worker_id
+        )
         with selection_metrics.time_source_attempt_phase(policy, "register"):
             register_tensors(result, ctx)
 

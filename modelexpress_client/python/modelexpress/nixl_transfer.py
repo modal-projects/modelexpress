@@ -974,6 +974,10 @@ class NixlTransferManager:
         """
         if self._agent is None:
             raise RuntimeError("NIXL agent not initialized")
+        if remote_agent_name in self._remote_agents and self._agent.check_remote_metadata(
+            remote_agent_name
+        ):
+            return
 
         logger.info(f"Fetching remote metadata from {remote_agent_name} at {ip}:{port}")
         self._agent.fetch_remote_metadata(remote_agent_name, ip, port)
