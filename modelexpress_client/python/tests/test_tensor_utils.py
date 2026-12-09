@@ -81,27 +81,27 @@ class TestFindHiddenAccelTensors:
         config = QuantConfig(device="cpu")
         # CUDA backend: CPU tensors must be ignored.
         results = _find_hidden_accel_tensors(
-            config, visited=set(), accelerator_backend=CudaAcceleratorBackend()
+            config, visited={}, accelerator_backend=CudaAcceleratorBackend()
         )
         assert len(results) == 0
 
     def test_finds_backend_tensor_on_plain_object(self, mock_accelerator_backend_cls):
         backend = mock_accelerator_backend_cls(torch_device_type="cpu")
         config = QuantConfig(device="cpu")
-        results = _find_hidden_accel_tensors(config, visited=set(), accelerator_backend=backend)
+        results = _find_hidden_accel_tensors(config, visited={}, accelerator_backend=backend)
         assert len(results) == 2  # a1_gscale, a2_gscale
 
     def test_finds_tensors_in_nested_dicts_and_lists(self, mock_accelerator_backend_cls):
         backend = mock_accelerator_backend_cls(torch_device_type="cpu")
         nested = NestedObj(device="cpu")
-        results = _find_hidden_accel_tensors(nested, visited=set(), accelerator_backend=backend)
+        results = _find_hidden_accel_tensors(nested, visited={}, accelerator_backend=backend)
         assert len(results) == 3  # w1, w2, buffers[0]
 
     def test_skips_non_tensor_attrs(self):
         config = QuantConfig(device="cpu")
         # CUDA backend: CPU tensors must be ignored.
         results = _find_hidden_accel_tensors(
-            config, visited=set(), accelerator_backend=CudaAcceleratorBackend()
+            config, visited={}, accelerator_backend=CudaAcceleratorBackend()
         )
         # CPU tensors are not CUDA; ints and strings are not tensors.
         # Nothing should be found.
@@ -115,7 +115,7 @@ class TestFindHiddenAccelTensors:
         obj.self_ref = obj
         # CUDA backend: this no-op CPU object graph must stay ignored.
         results = _find_hidden_accel_tensors(
-            obj, visited=set(), accelerator_backend=CudaAcceleratorBackend()
+            obj, visited={}, accelerator_backend=CudaAcceleratorBackend()
         )
         assert len(results) == 0
 
@@ -134,9 +134,36 @@ class TestFindHiddenAccelTensors:
             current = child
         current.tensor = torch.randn(4)
 
-        results = _find_hidden_accel_tensors(root, visited=set(), accelerator_backend=backend)
+        results = _find_hidden_accel_tensors(root, visited={}, accelerator_backend=backend)
         # Depth 20 limit should prevent finding the deep tensor
         assert len(results) == 0
+
+
+    def test_rewalks_object_reached_from_a_shallower_depth(self, mock_accelerator_backend_cls):
+        """An object first reached near the depth limit is walked again from a shallower path."""
+        backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+
+        class Node:
+            pass
+
+        tensor = torch.randn(4)
+        shared = Node()
+        current = shared
+        for _ in range(5):
+            current.child = Node()
+            current = current.child
+        current.tensor = tensor
+        deep = Node()
+        current = deep
+        for _ in range(18):
+            current.child = Node()
+            current = current.child
+        current.shared = shared
+
+        visited: dict[int, int] = {}
+        assert _find_hidden_accel_tensors(deep, visited=visited, accelerator_backend=backend) == []
+        results = _find_hidden_accel_tensors(shared, visited=visited, accelerator_backend=backend)
+        assert [found for _, found in results] == [tensor]
 
 
 # ---------------------------------------------------------------------------
@@ -198,6 +225,36 @@ class TestAdoptHiddenTensors:
         buffer_names = {name for name, _ in module.named_buffers()}
         assert any("a1_gscale" in name for name in buffer_names)
         assert any("a2_gscale" in name for name in buffer_names)
+
+    def test_walks_an_object_shared_by_many_modules_once(
+        self, mock_accelerator_backend_cls, monkeypatch
+    ):
+        """A config hanging off every module is walked once and its tensor adopted by the first module."""
+        from modelexpress import tensor_utils
+
+        backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+
+        class Config:
+            pass
+
+        config = Config()
+        config.scale = torch.randn(4)
+        model = nn.Sequential(*(nn.Linear(2, 2) for _ in range(4)))
+        for module in model:
+            module.config = config
+        walks = []
+        find = tensor_utils._find_hidden_accel_tensors
+
+        def counting_find(obj, *args, **kwargs):
+            if obj is config.scale:
+                walks.append(obj)
+            return find(obj, *args, **kwargs)
+
+        monkeypatch.setattr(tensor_utils, "_find_hidden_accel_tensors", counting_find)
+
+        assert adopt_hidden_tensors(model, backend) == 1
+        assert len(walks) == 1
+        assert [name for name, _ in model.named_buffers()] == ["0._mx_config_scale_t"]
 
     def test_skips_already_registered_tensors(self, mock_accelerator_backend_cls):
         backend = mock_accelerator_backend_cls(torch_device_type="cpu")
@@ -435,7 +492,7 @@ class TestTraversalRobustness:
         backend = mock_accelerator_backend_cls(torch_device_type="cpu")
         holder = {"weight": torch.randn(4), "proxy": LazyProxy()}
         found = _find_hidden_accel_tensors(
-            holder, visited=set(), accelerator_backend=backend
+            holder, visited={}, accelerator_backend=backend
         )
         assert [t.numel() for _, t in found] == [4]
 
@@ -444,7 +501,7 @@ class TestTraversalRobustness:
         holder = {"weight": torch.randn(4)}
         holder["proxy"] = CachingProxy(holder)
         found = _find_hidden_accel_tensors(
-            holder, visited=set(), accelerator_backend=backend
+            holder, visited={}, accelerator_backend=backend
         )
         assert any(t.numel() == 4 for _, t in found)
 
@@ -455,6 +512,6 @@ class TestTraversalRobustness:
         mod.lazy = LazyProxy()
         holder = {"weight": torch.randn(4), "mod": mod}
         found = _find_hidden_accel_tensors(
-            holder, visited=set(), accelerator_backend=backend
+            holder, visited={}, accelerator_backend=backend
         )
         assert [t.numel() for _, t in found] == [4]
